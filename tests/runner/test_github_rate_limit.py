@@ -62,6 +62,9 @@ def test_classify_names_only_a_rate_limit(
         (["api", "--hostname", _HOST, "repos/o/r/pulls/7/files"], True),
         (["api", "--hostname", _HOST, "--method", "GET", "repos/o/r/pulls", "-f", "head=x"], True),
         (["api", "--hostname", _HOST, "graphql", "-f", "query=q"], False),
+        (["api", "graphql", "-f", "query=query($n: Int!) { viewer { login } }"], True),
+        (["api", "graphql", "--raw-field", "query=\n{ viewer { login } }"], True),
+        (["api", "graphql", "-f", "query=mutation { addComment { clientMutationId } }"], False),
         (["api", "--hostname", _HOST, "-X", "PATCH", "repos/o/r/pulls/7", "--input", "f"], False),
         (["pr", "merge", "7"], False),
     ],
@@ -96,9 +99,12 @@ def test_answers_landing_while_a_hold_lasts_keep_it_and_add_no_strike() -> None:
     now[0] += 5.0
     for _ in range(4):
         assert holds.record(_HOST, "graphql", RateLimit("primary")) == first
-    # A longer stated wait stretches the hold, still without a strike.
-    longer = holds.record(_HOST, "graphql", RateLimit("local", 300.0))
-    assert (longer.strikes, longer.until_monotonic) == (1, now[0] + 300.0)
+    # A longer stated wait stretches the same hold, still without a strike.
+    local = holds.record(_HOST, "rest", RateLimit("local", 10.0))
+    longer = holds.record(_HOST, "rest", RateLimit("local", 300.0))
+    assert (longer.strikes, longer.since_monotonic) == (1, local.since_monotonic)
+    assert longer.until_monotonic == now[0] + 300.0
+    assert holds.held(_HOST, "rest") == longer
 
 
 def test_a_primary_hold_covers_its_budget_and_only_a_later_read_of_it_clears_it() -> None:
@@ -169,7 +175,7 @@ def test_with_the_flag_on_a_rate_limited_host_holds_its_reads_until_one_succeeds
         _gh(["pr", "view", "1", "-R", "github.com/o/r"])
     assert held[0] is None and "rate limiting" in held[2]
     assert calls.started == 4
-    assert github_resource.rate_limit_hold(_HOST) is not None
+    assert github_rate_limit.HOLDS.held(_HOST) is not None
 
     now[0] += github_rate_limit.FIRST_HOLD_SECONDS
     with github_resource._gh_call_count_scope() as calls:
@@ -222,7 +228,7 @@ def test_with_the_flag_off_every_read_runs_as_before(
     ):
         assert _gh(_VIEW) == _REST_LIMIT
         assert _gh(_VIEW) == _REST_LIMIT
-        assert github_resource.rate_limit_hold(_HOST) is None
+        assert github_rate_limit.HOLDS.held(_HOST) is None
     assert calls.started == 2
     assert github_rate_limit.HOLDS.held(_HOST) is None
 
@@ -233,38 +239,32 @@ def test_a_graphql_query_sent_with_fields_is_held_and_a_mutation_is_not(
     answers.append(_GRAPHQL_LIMIT)
     host = ["--hostname", _HOST]
     write = github_resource._pr_json_write
+
+    def send(query: str) -> tuple[int | None, str, str]:
+        return write(
+            "/root",
+            host=host,
+            token=None,
+            method="POST",
+            endpoint="graphql",
+            fields={"query": query},
+        )
+
     with github_resource._gh_call_count_scope() as calls:
-        write(
-            "/root",
-            host=host,
-            token=None,
-            method="POST",
-            endpoint="graphql",
-            fields={"query": "query { viewer { login } }"},
-        )
-        write(
-            "/root",
-            host=host,
-            token=None,
-            method="POST",
-            endpoint="graphql",
-            fields={"query": "query { viewer { login } }"},
-        )
-        write(
-            "/root",
-            host=host,
-            token=None,
-            method="POST",
-            endpoint="graphql",
-            fields={"query": "mutation { addComment { clientMutationId } }"},
-        )
+        limited = send("query { viewer { login } }")
+        held = send("query { viewer { login } }")
+        mutation = send("mutation { addComment { clientMutationId } }")
+    assert limited == _GRAPHQL_LIMIT
+    assert held[0] is None and "rate limiting" in held[2]
+    assert mutation == (0, "{}", "")
     assert calls.started == 2
 
 
-def _accounts(state: str) -> str:
-    return json.dumps(
-        {"hosts": {_HOST: [{"login": "octo", "active": True, "state": state, "host": _HOST}]}}
-    )
+def _accounts(state: str, error: str | None = None) -> str:
+    account = {"login": "octo", "active": True, "state": state, "host": _HOST}
+    if error is not None:
+        account["error"] = error
+    return json.dumps({"hosts": {_HOST: [account]}})
 
 
 def test_the_page_hears_of_the_limit_and_a_rate_limited_sign_in_check_is_no_answer(
@@ -283,19 +283,80 @@ def test_the_page_hears_of_the_limit_and_a_rate_limited_sign_in_check_is_no_answ
     assert isinstance(first["rate_limited"]["until"], int)
     assert first["pr"] is None
 
-    # The token check now fails the same way: the last good listing stands, as no answer.
+    # The token check now fails on the limit too: the last good listing stands, as no answer.
     clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
     github_rate_limit.HOLDS.forget()
     github_rate_limit.HOLDS.record(_HOST, "graphql", RateLimit("primary"))
-    answers.append((1, _accounts("error"), ""))
+    answers.append((1, _accounts("error", "API rate limit exceeded for user ID 1."), ""))
     again = github_resource._reference_info("/root", _PR)
     assert [account["state"] for account in again["accounts"]] == ["success"]
+    assert "error" not in again["accounts"][0] and "_error" not in again["accounts"][0]
     assert again["accounts_check"] == "failed"
     assert again["rate_limited"]["host"] == _HOST
+    # The check's limit holds the REST reads it spends.
+    assert github_rate_limit.HOLDS.held(_HOST, "rest") is not None
 
     with pr_resource.github_read_budget_scope(False):
         off = github_resource._reference_info("/root", _PR)
     assert "rate_limited" not in off
+
+
+def test_a_token_check_failing_otherwise_is_a_failing_sign_in_whatever_graphql_holds(
+    answers: list[tuple[int | None, str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _: "/bin/gh")
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _k: None)
+    github_rate_limit.HOLDS.record(_HOST, "graphql", RateLimit("primary"))
+    answers.append((1, _accounts("error", "HTTP 401: Bad credentials"), ""))
+
+    info = github_resource._reference_info("/root", _PR)
+
+    assert [account["state"] for account in info["accounts"]] == ["error"]
+    assert "accounts_check" not in info
+
+
+def test_a_failure_on_one_budget_never_reports_the_other_budgets_hold(
+    answers: list[tuple[int | None, str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _: "/bin/gh")
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _k: None)
+    monkeypatch.setattr(github_resource, "_pr_token", lambda *_a: None)
+    unauthorized = (1, "", "HTTP 401: Bad credentials")
+
+    # REST is held; the PR's GraphQL read runs and fails on its own, not on the limit.
+    github_rate_limit.HOLDS.record(_HOST, "rest", RateLimit("primary"))
+    answers.extend([(0, _accounts("success"), ""), unauthorized])
+    info = github_resource._reference_info("/root", _PR)
+    assert info["pr"] is None
+    assert "rate_limited" not in info
+
+    # GraphQL is held; a REST read failing on its own is no rate limit either.
+    github_rate_limit.HOLDS.forget()
+    github_rate_limit.HOLDS.record(_HOST, "graphql", RateLimit("primary"))
+    answers.append(unauthorized)
+    with pytest.raises(ValueError) as failed:
+        github_resource._pr_changed_files("/root", _PR)
+    assert not isinstance(failed.value, RateLimitedError)
+    # The REST read GitHub rate limited says so.
+    answers.append(_REST_LIMIT)
+    with pytest.raises(RateLimitedError):
+        github_resource._pr_changed_files("/root", _PR)
+
+
+def test_the_commit_and_reviewer_lookups_wait_while_graphql_is_held(
+    answers: list[tuple[int | None, str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    github_rate_limit.HOLDS.record(_HOST, "graphql", RateLimit("primary"))
+    pr = {"user": {"login": "octo"}}
+    with github_resource._gh_call_count_scope() as calls:
+        heads = github_resource._other_pr_heads("/root", _PR, pr, ["a1"])
+        with pytest.raises(ValueError, match="reviewers"):
+            github_resource._assignable_users("/root", ["--hostname", _HOST], None, _PR)
+    assert heads == {}
+    assert calls.started == 0
 
 
 def test_review_conversations_say_the_limit_while_the_host_is_held(

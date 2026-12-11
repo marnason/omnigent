@@ -32,6 +32,7 @@ vi.mock("@/lib/pullRequestRpc", async (importOriginal) =>
 
 import { IDLE_POLL_AFTER_MS } from "@/lib/githubPollIdle";
 import { resetHostTransportRecovery } from "@/lib/hostTransportRecovery";
+import { PullRequestRefreshFailedError } from "@/lib/pullRequestRefreshFailure";
 import {
   pullRequestInfoQueryOptions,
   usePullRequestInfo,
@@ -104,8 +105,19 @@ it("waits until the limit lifts after a shown PR's read is rate limited, then re
     wrapper,
   });
 
+  // While the limit lasts, the PR stays and the failed refresh says why.
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(HOLD_MS + 5 * 60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+  });
+  expect(heldAt).not.toBeNull();
+  expect(result.current.data?.pr?.title).toBe("Add offline PRs");
+  expect(result.current.error).toBeInstanceOf(PullRequestRefreshFailedError);
+  expect((result.current.error as PullRequestRefreshFailedError).rateLimited?.host).toBe(
+    "github.com",
+  );
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(HOLD_MS + 4 * 60_000);
   });
   client.clear();
 

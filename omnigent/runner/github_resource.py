@@ -301,13 +301,15 @@ def _gh(
         _gh_graphql_read.get() or github_rate_limit.network_read(argv)
     )
     budget = github_rate_limit.call_budget(argv)
-    if reads and github_rate_limit.HOLDS.held(budget_host, budget) is not None:
+    if reads and (held := github_rate_limit.HOLDS.held(budget_host, budget)) is not None:
+        _note_read_limit(held)
         return None, "", _RATE_LIMIT_HELD
     if (count := _gh_call_count.get()) is not None:
         count.started += 1
     started = github_rate_limit.HOLDS.now()
     result = _run(invocation.argv, cwd=cwd, timeout=timeout, env=invocation.env)
     if budget_host is not None:
+        hold = None
         if (limit := github_rate_limit.classify(*result)) is not None:
             hold = github_rate_limit.HOLDS.record(budget_host, budget, limit)
             _logger.warning(
@@ -319,6 +321,8 @@ def _gh(
         elif reads and result[0] == 0:
             # Only a read GitHub answered shows the limit lifted; a local command says nothing.
             github_rate_limit.HOLDS.clear(budget_host, budget, started)
+        if reads:
+            _note_read_limit(hold)
     if (
         deadline is not None
         and result[0] is None
@@ -348,19 +352,43 @@ def _graphql_read(query: object) -> Iterator[None]:
 _RATE_LIMIT_HELD = "GitHub is rate limiting this host; reads wait until the limit resets"
 
 
-def rate_limit_hold(host: str) -> github_rate_limit.Hold | None:
-    """*host*'s hold while ``github_read_budget`` is on and GitHub is rate limiting it."""
-    if not pr_resource.github_read_budget_on():
-        return None
-    return github_rate_limit.HOLDS.held(host.lower())
+@dataclass
+class RateLimitWatch:
+    """The rate limit the last ``gh`` read in a :func:`watch_rate_limit` block hit, if any."""
+
+    hold: github_rate_limit.Hold | None = None
 
 
-def raise_if_rate_limited(host: str) -> None:
+_gh_rate_limit_watch: ContextVar[RateLimitWatch | None] = ContextVar(
+    "gh_rate_limit_watch", default=None
+)
+
+
+def _note_read_limit(hold: github_rate_limit.Hold | None) -> None:
+    if (watch := _gh_rate_limit_watch.get()) is not None:
+        watch.hold = hold
+
+
+@contextmanager
+def watch_rate_limit() -> Iterator[RateLimitWatch]:
+    """Hear whether the block's last ``gh`` read was held or rate limited, and by which hold.
+
+    So a failed read reports its own budget's limit, never a hold on the host's other budget.
+    """
+    watch = RateLimitWatch()
+    token = _gh_rate_limit_watch.set(watch)
+    try:
+        yield watch
+    finally:
+        _gh_rate_limit_watch.reset(token)
+
+
+def raise_if_rate_limited(watch: RateLimitWatch) -> None:
     """Refuse a failed read with the rate limit, when that is why it failed.
 
-    :raises RateLimitedError: While *host* is held.
+    :raises RateLimitedError: When the watched read was held or rate limited.
     """
-    if (hold := rate_limit_hold(host)) is not None:
+    if (hold := watch.hold) is not None:
         raise RateLimitedError(hold.host, hold.until_monotonic - time.monotonic())
 
 
@@ -641,20 +669,37 @@ def _listed_accounts(root: str) -> list[dict[str, Any]] | None:
                     "active": bool(entry.get("active")),
                     "state": entry.get("state"),
                     "host": entry.get("host") or host,
+                    # Why the check failed, only to tell a rate limit apart; never reported.
+                    "_error": entry.get("error") if isinstance(entry.get("error"), str) else "",
                 }
             )
     return accounts
 
 
+def _rate_limited_check(account: dict[str, Any]) -> bool:
+    """Whether a failing account check failed on a rate limit, with ``github_read_budget`` on.
+
+    Its own error text says so (and holds the host's REST reads, which the check spends), or
+    a secondary or local limit holds every read of its host.
+    """
+    if account.get("state") != "error" or not pr_resource.github_read_budget_on():
+        return False
+    host = str(account.get("host")).lower()
+    if (limit := github_rate_limit.classify_message(str(account.get("_error") or ""))) is not None:
+        github_rate_limit.HOLDS.record(host, "rest", limit)
+        return True
+    hold = github_rate_limit.HOLDS.held(host, "rest")
+    return hold is not None and hold.kind != "primary"
+
+
 def _read_accounts(root: str) -> _AccountsAnswer:
     global _accounts_listed
     accounts = _listed_accounts(root)
-    if accounts is not None and any(
-        account.get("state") == "error" and rate_limit_hold(str(account.get("host"))) is not None
-        for account in accounts
-    ):
+    if accounts is not None and any(_rate_limited_check(account) for account in accounts):
         # A rate-limited token check reads as a failing one; it says nothing about the sign-in.
         accounts = None
+    if accounts is not None:
+        accounts = [{k: v for k, v in a.items() if k != "_error"} for a in accounts]
     if accounts is not None:
         authenticated = any(a.get("state") == "success" for a in accounts)
         listed_at = time.time()
@@ -1781,13 +1826,14 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
         [a for a in accounts if a.get("host") == reference.host],
         _config.github_account_preference(_repo_argument(reference)),
     )
-    data = _pr_json(
-        root,
-        reference,
-        _PR_VIEW_FIELDS + ",headRefOid,baseRefOid,headRepository,headRepositoryOwner",
-    )
+    with watch_rate_limit() as watch:
+        data = _pr_json(
+            root,
+            reference,
+            _PR_VIEW_FIELDS + ",headRefOid,baseRefOid,headRepository,headRepositoryOwner",
+        )
     if data is None:
-        if (hold := rate_limit_hold(reference.host)) is not None:
+        if (hold := watch.hold) is not None:
             info["rate_limited"] = hold.payload()
         return info
     author = data.get("author")
@@ -2068,20 +2114,20 @@ def _pr_changed_files(root: str, reference: PullRequestRef | None) -> dict[str, 
     if number is None:
         return empty
     repository = reference.repository if reference else "{owner}/{repo}"
-    rc, out, _ = _gh(
-        [
-            "api",
-            *host_args,
-            "--paginate",
-            *(["--slurp"] if reference else []),
-            f"repos/{repository}/pulls/{number}/files?per_page=100",
-        ],
-        cwd=root,
-        token=token,
-    )
+    with watch_rate_limit() as watch:
+        rc, out, _ = _gh(
+            [
+                "api",
+                *host_args,
+                "--paginate",
+                *(["--slurp"] if reference else []),
+                f"repos/{repository}/pulls/{number}/files?per_page=100",
+            ],
+            cwd=root,
+            token=token,
+        )
     if rc != 0:
-        if reference is not None:
-            raise_if_rate_limited(reference.host)
+        raise_if_rate_limited(watch)
         raise ValueError("GitHub could not load the PR's changed files. Refresh to retry.")
     try:
         entries = json.loads(out)
@@ -2469,13 +2515,12 @@ def _host_args(root: str, reference: PullRequestRef) -> list[str]:
 
 
 def _pr_api(root: str, reference: PullRequestRef, endpoint: str) -> dict[str, Any]:
-    rc, out, _ = _gh(
-        ["api", *_host_args(root, reference), endpoint],
-        cwd=root,
-        token=_pr_token(root, reference),
-    )
+    host_args = _host_args(root, reference)
+    token = _pr_token(root, reference)
+    with watch_rate_limit() as watch:
+        rc, out, _ = _gh(["api", *host_args, endpoint], cwd=root, token=token)
     if rc != 0:
-        raise_if_rate_limited(reference.host)
+        raise_if_rate_limited(watch)
         raise ValueError("GitHub could not load the selected PR's file content")
     try:
         result = json.loads(out)

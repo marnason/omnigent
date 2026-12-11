@@ -52,16 +52,20 @@ _SENDS_FIELDS = frozenset({"-f", "--raw-field", "-F", "--field", "--input"})
 
 
 def network_read(argv: Sequence[str]) -> bool:
-    """Whether ``gh`` *argv* only reads GitHub: a ``pr view``-style read or a ``gh api`` GET.
+    """Whether ``gh`` *argv* only reads GitHub: a ``pr view``-style read, a ``gh api`` GET, or
+    a ``gh api graphql`` query.
 
     ``gh api`` sends a GET unless ``-X``/``--method`` names another method or it sends
-    fields; a GraphQL query sent as a POST says so itself (see ``_gh``'s ``read``).
+    fields. GraphQL sends a query and a mutation alike as a POST, so its ``query=`` field
+    tells them apart; a query sent with ``--input`` says so itself (see ``_graphql_read``).
     """
     words = list(argv)
     if tuple(words[:2]) in _NETWORK_READS:
         return True
     if not words or words[0] != "api":
         return False
+    if "graphql" in words[1:]:
+        return any(_graphql_query_field(field) for field in _field_values(words))
     for flag in ("-X", "--method"):
         if flag in words[:-1]:
             return words[words.index(flag) + 1].upper() == "GET"
@@ -81,6 +85,16 @@ def call_budget(argv: Sequence[str]) -> Budget:
     if words[:1] == ["api"] and "graphql" in words[1:]:
         return "graphql"
     return "rest"
+
+
+def _field_values(words: list[str]) -> list[str]:
+    return [words[i + 1] for i, word in enumerate(words[:-1]) if word in _SENDS_FIELDS]
+
+
+def _graphql_query_field(field: str) -> bool:
+    """Whether a ``gh api`` field is a GraphQL ``query=`` that reads, not a mutation."""
+    name, _, value = field.partition("=")
+    return name == "query" and value.lstrip().startswith(("query", "{"))
 
 
 def call_host(argv: Sequence[str]) -> str | None:
@@ -121,6 +135,15 @@ def classify(returncode: int | None, stdout: str, stderr: str) -> RateLimit | No
         return RateLimit("secondary")
     if _graphql_rate_limited(stdout):
         return RateLimit("primary")
+    return None
+
+
+def classify_message(message: str) -> RateLimit | None:
+    """The rate limit an error message names, such as a failing account check's, or ``None``."""
+    if _PRIMARY.search(message):
+        return RateLimit("primary")
+    if _SECONDARY.search(message):
+        return RateLimit("secondary")
     return None
 
 

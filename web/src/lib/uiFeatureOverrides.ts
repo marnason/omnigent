@@ -83,12 +83,6 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
       "Diff the Changes review's files from one patch the host writes. Off reads each file's two texts whole, as before.",
   },
   {
-    feature: "github_read_budget",
-    label: "GitHub read budget",
-    description:
-      "Spend less of the host's GitHub API budget, and pause pull request reads until GitHub's rate limit resets. Off reads as before.",
-  },
-  {
     feature: "terminal_theme_colors",
     label: "Terminal theme colors",
     description: "Color terminal panes from the active theme, including custom themes.",
