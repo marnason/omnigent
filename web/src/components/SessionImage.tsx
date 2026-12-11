@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ImageIcon } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentHostConfig } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
+import { registerRateLimitRecovery } from "@/lib/throttleWindow";
 import { ZoomableImage } from "@/components/ImageLightbox";
 
 export interface SessionImageProps {
@@ -140,6 +141,7 @@ export function InlineImage({
   // Tracked by source rather than as a bare flag, so a later block swapping in a
   // different `src` on the same slot retries instead of staying stuck failed.
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const reload = useRateLimitedImageReload(downloadPath);
 
   // A truncated or corrupt `data:` URI decodes to nothing; showing the chip
   // keeps it off the lightbox.
@@ -162,7 +164,7 @@ export function InlineImage({
   return (
     <div className={variant === "userAttachment" ? USER_ATTACHMENT_BOX : PREVIEW_BOX}>
       <ZoomableImage
-        src={src}
+        src={reload.src(src)}
         alt={alt}
         className={cn(
           variant === "userAttachment" ? USER_ATTACHMENT_IMAGE : PREVIEW_IMAGE,
@@ -180,10 +182,62 @@ export function InlineImage({
         // non-data src remains available for retry on error.
         onError={() => {
           if (src !== undefined && src.startsWith("data:")) setFailedSrc(src);
+          else if (src !== undefined) reload.failed();
         }}
       />
     </div>
   );
+}
+
+/**
+ * Reload a session file image the rate limiter refused. The browser loads an `<img>`
+ * itself, so the page's rate-limit handling never sees its 429: one authenticated read
+ * learns why it failed, and on a 429 the page's rate-limit recovery reads it again once
+ * the limit lets it, then the image loads again. Any other failure stays as it is.
+ *
+ * @param path - The image's app API path; without one nothing is reloaded.
+ */
+function useRateLimitedImageReload(path: string | undefined) {
+  const [attempt, setAttempt] = useState(0);
+  const stopRecovery = useRef<(() => void) | null>(null);
+  const probing = useRef(false);
+  useEffect(
+    () => () => {
+      stopRecovery.current?.();
+      stopRecovery.current = null;
+    },
+    [path],
+  );
+  const reloadIfReadable = async (): Promise<boolean> => {
+    let status: number;
+    try {
+      status = (await authenticatedFetch(path!)).status;
+    } catch {
+      return false;
+    }
+    if (status === 429) return true;
+    stopRecovery.current?.();
+    stopRecovery.current = null;
+    if (status >= 200 && status < 300) setAttempt((n) => n + 1);
+    return false;
+  };
+  return {
+    /** The image's src, made distinct on each reload so the browser asks again. */
+    src: (src: string | undefined) =>
+      src === undefined || attempt === 0
+        ? src
+        : `${src}${src.includes("?") ? "&" : "?"}reload=${attempt}`,
+    failed: () => {
+      if (path === undefined || stopRecovery.current !== null || probing.current) return;
+      probing.current = true;
+      void reloadIfReadable().then((refused) => {
+        probing.current = false;
+        if (refused && stopRecovery.current === null) {
+          stopRecovery.current = registerRateLimitRecovery(reloadIfReadable);
+        }
+      });
+    },
+  };
 }
 
 type LoadState = "loading" | "loaded" | "error";

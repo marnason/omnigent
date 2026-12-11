@@ -100,6 +100,48 @@ describe("SessionImage (standalone, no host fetcher)", () => {
     );
   });
 
+  it("reloads an image the rate limiter refused once the page's recovery gets it through", async () => {
+    // The browser loads the <img> itself, so one authenticated read learns it was a 429;
+    // the page's rate-limit recovery then reads it again and the image loads again.
+    const { runRateLimitRecoveries } = await import("@/lib/throttleWindow");
+    authenticatedFetch
+      .mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockResolvedValueOnce(new Response("x", { status: 200 }));
+    render(<SessionImage path="/v1/sessions/a/files/x/content" alt="diagram" />);
+    fireEvent.error(screen.getByRole("img", { name: "diagram" }));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+      "src",
+      "/v1/sessions/a/files/x/content",
+    );
+
+    expect(await runRateLimitRecoveries()).toBe(false);
+    await waitFor(() =>
+      expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+        "src",
+        "/v1/sessions/a/files/x/content?reload=1",
+      ),
+    );
+    // Loaded, so the recovery has nothing left to retry.
+    await runRateLimitRecoveries();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves an image that failed for another reason as it is", async () => {
+    const { runRateLimitRecoveries } = await import("@/lib/throttleWindow");
+    authenticatedFetch.mockResolvedValue(new Response(null, { status: 404 }));
+    render(<SessionImage path="/v1/sessions/a/files/gone/content" alt="diagram" />);
+    fireEvent.error(screen.getByRole("img", { name: "diagram" }));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+
+    await runRateLimitRecoveries();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+      "src",
+      "/v1/sessions/a/files/gone/content",
+    );
+  });
+
   it("keeps the image while the path is unresolved", () => {
     // WHY: no session loaded yet means nothing has failed — a stray error on
     // the src-less <img> must not latch and strand the slot on a chip.
