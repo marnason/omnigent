@@ -76,8 +76,8 @@ from omnigent import config as _config
 from omnigent.git_providers import EnvInstances, host_of
 from omnigent.git_providers.github import GitHubProvider
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.runner import github_rate_limit, pr_resource
 from omnigent.runner import github_review_fields as review_fields
-from omnigent.runner import pr_resource
 from omnigent.runner.git_providers import (
     COMMIT_OBJECT,
     MERGE_OPTIONS_OBJECT,
@@ -92,6 +92,7 @@ from omnigent.runner.git_providers import (
     ReviewerRef,
     local_git,
 )
+from omnigent.runner.pull_request_errors import RateLimitedError
 from omnigent.runner.session_prs import PullRequestRef
 from omnigent.runtime.filesystem_registry import _git_timeout_seconds
 
@@ -274,8 +275,16 @@ def _gh_invocation(argv: list[str], *, token: str | None, host: str | None) -> G
 def _gh(
     argv: list[str], *, cwd: str, token: str | None = None, timeout: float | None = None
 ) -> tuple[int | None, str, str]:
-    # ``timeout`` replaces the per-call limit: higher for a slow call such as a video
-    # upload, lower for a best-effort one.
+    """Run ``gh`` with *argv*; see :func:`_run` for the answer.
+
+    With ``github_read_budget`` on, a read of a host GitHub is rate limiting answers like a
+    call that never ran, without starting ``gh``, until the hold on that host ends. Whether
+    a call only reads comes from *argv* (:func:`github_rate_limit.network_read`), or from
+    :func:`_graphql_read` for a GraphQL query sent with fields.
+
+    :param timeout: Replaces the per-call limit: higher for a slow call such as a video
+        upload, lower for a best-effort one.
+    """
     timeout = timeout or _gh_timeout_seconds()
     if (deadline := _gh_deadline.get()) is not None:
         timeout = min(timeout, deadline - time.monotonic())
@@ -283,9 +292,31 @@ def _gh(
             _gh_timed_out.set(True)
             return None, "", "gh deadline exceeded"
     invocation = _gh_invocation(argv, token=token, host=_gh_target_host.get())
+    budget_host = (
+        (github_rate_limit.call_host(argv) or invocation.host)
+        if pr_resource.github_read_budget_on()
+        else None
+    )
+    reads = budget_host is not None and (
+        _gh_graphql_read.get() or github_rate_limit.network_read(argv)
+    )
+    if reads and github_rate_limit.HOLDS.held(budget_host) is not None:
+        return None, "", _RATE_LIMIT_HELD
     if (count := _gh_call_count.get()) is not None:
         count.started += 1
     result = _run(invocation.argv, cwd=cwd, timeout=timeout, env=invocation.env)
+    if budget_host is not None:
+        if (limit := github_rate_limit.classify(*result)) is not None:
+            hold = github_rate_limit.HOLDS.record(budget_host, limit)
+            _logger.warning(
+                "github_resource: GitHub is rate limiting %s (%s); holding its reads for %.0fs",
+                budget_host,
+                limit.kind,
+                hold.until_monotonic - time.monotonic(),
+            )
+        elif reads and result[0] == 0:
+            # Only a read GitHub answered shows the limit lifted; a local command says nothing.
+            github_rate_limit.HOLDS.clear(budget_host)
     if (
         deadline is not None
         and result[0] is None
@@ -294,6 +325,41 @@ def _gh(
     ):
         _gh_timed_out.set(True)
     return result
+
+
+# Set around a GraphQL query, which ``gh api`` sends as a POST like a mutation.
+_gh_graphql_read: ContextVar[bool] = ContextVar("gh_graphql_read", default=False)
+
+
+@contextmanager
+def _graphql_read(query: object) -> Iterator[None]:
+    """Mark the ``gh`` calls in the block as reads when *query* is a GraphQL query."""
+    reads = isinstance(query, str) and query.lstrip().startswith(("query", "{"))
+    token = _gh_graphql_read.set(reads)
+    try:
+        yield
+    finally:
+        _gh_graphql_read.reset(token)
+
+
+# What a held read answers in place of ``gh``'s stderr; it never names an account or token.
+_RATE_LIMIT_HELD = "GitHub is rate limiting this host; reads wait until the limit resets"
+
+
+def rate_limit_hold(host: str) -> github_rate_limit.Hold | None:
+    """*host*'s hold while ``github_read_budget`` is on and GitHub is rate limiting it."""
+    if not pr_resource.github_read_budget_on():
+        return None
+    return github_rate_limit.HOLDS.held(host.lower())
+
+
+def raise_if_rate_limited(host: str) -> None:
+    """Refuse a failed read with the rate limit, when that is why it failed.
+
+    :raises RateLimitedError: While *host* is held.
+    """
+    if (hold := rate_limit_hold(host)) is not None:
+        raise RateLimitedError(hold.host, hold.until_monotonic - time.monotonic())
 
 
 @contextmanager
@@ -458,8 +524,9 @@ def _reporting_accounts_check(
 
 
 def _forget_gh_accounts() -> None:
-    """Drop the cached listing, so the next read asks ``gh``; for tests."""
+    """Drop the cached listing and rate-limit holds, so the next read asks ``gh``; for tests."""
     global _accounts_listed, _accounts_refreshes, _accounts_refreshed, _accounts_refreshed_at
+    github_rate_limit.HOLDS.forget()
     with _accounts_lock:
         _accounts_listed = None
         _accounts_refreshes = 0
@@ -580,6 +647,12 @@ def _listed_accounts(root: str) -> list[dict[str, Any]] | None:
 def _read_accounts(root: str) -> _AccountsAnswer:
     global _accounts_listed
     accounts = _listed_accounts(root)
+    if accounts is not None and any(
+        account.get("state") == "error" and rate_limit_hold(str(account.get("host"))) is not None
+        for account in accounts
+    ):
+        # A rate-limited token check reads as a failing one; it says nothing about the sign-in.
+        accounts = None
     if accounts is not None:
         authenticated = any(a.get("state") == "success" for a in accounts)
         listed_at = time.time()
@@ -1321,25 +1394,26 @@ def _refresh_conversation(
         }
       }
     }"""
-    rc, out, _ = _gh(
-        [
-            "api",
-            *host,
-            "graphql",
-            # gh caches per token; busy tails and just-changed comments read fresh.
-            *(["--cache", f"{_CONVERSATION_CACHE_SECONDS}s"] if cached else []),
-            "-f",
-            f"query={query}",
-            "-f",
-            f"owner={owner}",
-            "-f",
-            f"name={name}",
-            "-F",
-            f"number={reference.number}",
-        ],
-        cwd=cwd,
-        token=token,
-    )
+    with _graphql_read(query):
+        rc, out, _ = _gh(
+            [
+                "api",
+                *host,
+                "graphql",
+                # gh caches per token; busy tails and just-changed comments read fresh.
+                *(["--cache", f"{_CONVERSATION_CACHE_SECONDS}s"] if cached else []),
+                "-f",
+                f"query={query}",
+                "-f",
+                f"owner={owner}",
+                "-f",
+                f"name={name}",
+                "-F",
+                f"number={reference.number}",
+            ],
+            cwd=cwd,
+            token=token,
+        )
     if rc != 0:
         return
     try:
@@ -1711,6 +1785,8 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
         _PR_VIEW_FIELDS + ",headRefOid,baseRefOid,headRepository,headRepositoryOwner",
     )
     if data is None:
+        if (hold := rate_limit_hold(reference.host)) is not None:
+            info["rate_limited"] = hold.payload()
         return info
     author = data.get("author")
     info.update(
@@ -2002,6 +2078,8 @@ def _pr_changed_files(root: str, reference: PullRequestRef | None) -> dict[str, 
         token=token,
     )
     if rc != 0:
+        if reference is not None:
+            raise_if_rate_limited(reference.host)
         raise ValueError("GitHub could not load the PR's changed files. Refresh to retry.")
     try:
         entries = json.loads(out)
@@ -2395,6 +2473,7 @@ def _pr_api(root: str, reference: PullRequestRef, endpoint: str) -> dict[str, An
         token=_pr_token(root, reference),
     )
     if rc != 0:
+        raise_if_rate_limited(reference.host)
         raise ValueError("GitHub could not load the selected PR's file content")
     try:
         result = json.loads(out)
@@ -2995,11 +3074,12 @@ def _pr_json_write(
     ) as payload:
         json.dump(fields, payload)
         payload.close()
-        return _gh(
-            ["api", *host, "-X", method, endpoint, "--input", payload.name],
-            cwd=root,
-            token=token,
-        )
+        with _graphql_read(fields.get("query") if endpoint == "graphql" else None):
+            return _gh(
+                ["api", *host, "-X", method, endpoint, "--input", payload.name],
+                cwd=root,
+                token=token,
+            )
 
 
 def _create_comment(root: str, reference: PullRequestRef, *, body: str) -> dict[str, Any]:

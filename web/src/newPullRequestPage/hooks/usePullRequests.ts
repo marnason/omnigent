@@ -36,6 +36,7 @@
 // An offline runner fails as `RunnerOfflineError`, and a missing workspace reads as `no_os_env`.
 
 import { resetPullRequestInfoOnUserSwitch } from "@/pullRequestPage/pullRequestInfoUserSwitch";
+import { rateLimitedPollInterval } from "@/lib/githubRateLimit";
 import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
 import { withWrittenThread } from "@/lib/reviewThreadsHistory";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
@@ -444,6 +445,14 @@ export interface PullRequestAssociation {
   last_seen_at?: number | null;
 }
 
+/** A rate limit GitHub put on the host's login, as the host reports it. */
+export interface PullRequestRateLimit {
+  host: string;
+  /** Epoch seconds when the host reads again. */
+  until: number;
+  kind: "primary" | "secondary" | "local";
+}
+
 export interface PullRequestInfo {
   object: "session.github.info";
   prs?: PullRequestAssociation[];
@@ -469,6 +478,11 @@ export interface PullRequestInfo {
    * rate limited), so its accounts may be the last good ones. Never a sign-out.
    */
   accounts_check?: "failed";
+  /**
+   * GitHub is rate limiting the host's login on `host` until `until` (epoch seconds), so its
+   * reads wait. Sent only while the server's `github_read_budget` flag is on.
+   */
+  rate_limited?: PullRequestRateLimit;
   /** Set on the page only, once an account switch made this read's account unknown. */
   account_changed?: true;
   /** Set by this client on an overview restored from this device, until GitHub answers again. */
@@ -1007,7 +1021,8 @@ export function pullRequestInfoQueryOptions(
                   : detailsPollInterval(query, info, options.checksPacing);
             // A failing read backs off on its own. The hourly backstop is a deadline nothing but
             // a hold stretches; a row's 30 s poll slows while nobody uses the window.
-            return pacedPollInterval(query, interval, null, {
+            // While GitHub rate limits the host, the next poll waits for the limit to lift.
+            return pacedPollInterval(query, rateLimitedPollInterval(info, interval), null, {
               kind: backstop && hourlyBackstop ? "deadline" : "poll",
               idlePaced: options.poll === "list" && options.idlePaced === true && !backstop,
             });

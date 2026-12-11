@@ -1,0 +1,231 @@
+"""A rate-limited ``gh`` answer holds that host's reads, and says so, only with the flag on."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+
+import pytest
+
+from omnigent.runner import github_rate_limit, github_resource, pr_resource
+from omnigent.runner.github_rate_limit import RateLimit
+from omnigent.runner.pull_request_errors import RateLimitedError
+from omnigent.runner.session_prs import PullRequestRef
+
+_HOST = "ghe.example.com"
+_PR = PullRequestRef.from_url(f"https://{_HOST}/example/app/pull/7")
+_VIEW = ["pr", "view", "7", "-R", f"{_HOST}/example/app", "--json", "title"]
+_REST_LIMIT = (1, "", "API rate limit exceeded for user ID 1. (HTTP 403)")
+_GRAPHQL_LIMIT = (
+    1,
+    json.dumps({"data": None, "errors": [{"type": "RATE_LIMITED", "message": "limit"}]}),
+    "GraphQL: API rate limit already exceeded for user ID 1.",
+)
+
+
+@pytest.mark.parametrize(
+    ("answer", "limit"),
+    [
+        (_REST_LIMIT, RateLimit("primary")),
+        (_GRAPHQL_LIMIT, RateLimit("primary")),
+        ((0, _GRAPHQL_LIMIT[1], ""), RateLimit("primary")),
+        ((1, "", "You have exceeded a secondary rate limit."), RateLimit("secondary")),
+        ((1, "", "HTTP 429: Too Many Requests"), RateLimit("secondary")),
+        (
+            (75, "", "[command_timer] Rate limit reached for gh auth; retry in 1sec."),
+            RateLimit("local", 1.0),
+        ),
+        ((75, "", "Rate limit reached; retry in 2 min"), RateLimit("local", 120.0)),
+        ((75, "", ""), None),
+        ((1, "", "HTTP 401: Bad credentials"), None),
+        ((1, "", "The client certificate is missing or expired"), None),
+        ((0, '{"data": {}}', ""), None),
+        ((None, "", "timed out"), None),
+    ],
+)
+def test_classify_names_only_a_rate_limit(
+    answer: tuple[int | None, str, str], limit: RateLimit | None
+) -> None:
+    assert github_rate_limit.classify(*answer) == limit
+
+
+@pytest.mark.parametrize(
+    ("argv", "reads"),
+    [
+        (_VIEW, True),
+        (["pr", "diff", "7"], True),
+        (["auth", "status", "--json", "hosts"], True),
+        (["auth", "token", "-h", _HOST], False),
+        (["repo", "set-default", "--view"], False),
+        (["api", "--hostname", _HOST, "repos/o/r/pulls/7/files"], True),
+        (["api", "--hostname", _HOST, "--method", "GET", "repos/o/r/pulls", "-f", "head=x"], True),
+        (["api", "--hostname", _HOST, "graphql", "-f", "query=q"], False),
+        (["api", "--hostname", _HOST, "-X", "PATCH", "repos/o/r/pulls/7", "--input", "f"], False),
+        (["pr", "merge", "7"], False),
+    ],
+)
+def test_network_read_tells_reads_from_writes_and_local_commands(
+    argv: list[str], reads: bool
+) -> None:
+    assert github_rate_limit.network_read(argv) is reads
+
+
+def test_a_hold_doubles_per_answer_up_to_its_cap_and_takes_a_stated_wait() -> None:
+    now = [100.0]
+    holds = github_rate_limit.Holds(monotonic=lambda: now[0], epoch=lambda: 1_000_000 + now[0])
+    waits = [holds.record(_HOST, RateLimit("primary")).until_monotonic - now[0] for _ in range(6)]
+    assert waits == [60.0, 120.0, 240.0, 480.0, 900.0, 900.0]
+    assert holds.record(_HOST, RateLimit("local", 1.0)).until_monotonic == now[0] + 1.0
+    assert holds.held(_HOST) is not None
+    now[0] += 1.0
+    assert holds.held(_HOST) is None
+    holds.clear(_HOST)
+    assert holds.record(_HOST, RateLimit("primary")).strikes == 1
+
+
+@pytest.fixture
+def answers(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[int | None, str, str]]]:
+    """``gh``'s next answers, in turn; each start is counted by :func:`_gh_call_count_scope`."""
+    queued: list[tuple[int | None, str, str]] = []
+    monkeypatch.setattr(
+        github_resource, "_run", lambda _argv, **_: queued.pop(0) if queued else (0, "{}", "")
+    )
+    yield queued
+
+
+def _gh(argv: list[str]) -> tuple[int | None, str, str]:
+    return github_resource._gh(argv, cwd="/root")
+
+
+def test_with_the_flag_on_a_rate_limited_host_holds_its_reads_until_one_succeeds(
+    answers: list[tuple[int | None, str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+    monkeypatch.setattr(
+        github_rate_limit, "HOLDS", github_rate_limit.Holds(monotonic=lambda: now[0])
+    )
+    answers.append(_REST_LIMIT)
+    with github_resource._gh_call_count_scope() as calls:
+        assert _gh(_VIEW) == _REST_LIMIT
+        held = _gh(_VIEW)
+        # A local command neither waits nor tells the hold anything.
+        _gh(["auth", "token", "-h", _HOST])
+        # Writes still run, and keep their own refusal.
+        _gh(["api", "--hostname", _HOST, "-X", "PATCH", "repos/o/r/pulls/7", "--input", "f"])
+        # Another host's reads run.
+        _gh(["pr", "view", "1", "-R", "github.com/o/r"])
+    assert held[0] is None and "rate limiting" in held[2]
+    assert calls.started == 4
+    assert github_resource.rate_limit_hold(_HOST) is not None
+
+    now[0] += github_rate_limit.FIRST_HOLD_SECONDS
+    with github_resource._gh_call_count_scope() as calls:
+        assert _gh(_VIEW)[0] == 0
+    assert calls.started == 1
+    assert github_rate_limit.HOLDS.held(_HOST) is None
+
+
+def test_with_the_flag_off_every_read_runs_as_before(
+    answers: list[tuple[int | None, str, str]],
+) -> None:
+    answers.extend([_REST_LIMIT, _REST_LIMIT])
+    with (
+        pr_resource.github_read_budget_scope(False),
+        github_resource._gh_call_count_scope() as calls,
+    ):
+        assert _gh(_VIEW) == _REST_LIMIT
+        assert _gh(_VIEW) == _REST_LIMIT
+        assert github_resource.rate_limit_hold(_HOST) is None
+    assert calls.started == 2
+    assert github_rate_limit.HOLDS.held(_HOST) is None
+
+
+def test_a_graphql_query_sent_with_fields_is_held_and_a_mutation_is_not(
+    answers: list[tuple[int | None, str, str]],
+) -> None:
+    answers.append(_GRAPHQL_LIMIT)
+    host = ["--hostname", _HOST]
+    write = github_resource._pr_json_write
+    with github_resource._gh_call_count_scope() as calls:
+        write(
+            "/root",
+            host=host,
+            token=None,
+            method="POST",
+            endpoint="graphql",
+            fields={"query": "query { viewer { login } }"},
+        )
+        write(
+            "/root",
+            host=host,
+            token=None,
+            method="POST",
+            endpoint="graphql",
+            fields={"query": "query { viewer { login } }"},
+        )
+        write(
+            "/root",
+            host=host,
+            token=None,
+            method="POST",
+            endpoint="graphql",
+            fields={"query": "mutation { addComment { clientMutationId } }"},
+        )
+    assert calls.started == 2
+
+
+def _accounts(state: str) -> str:
+    return json.dumps(
+        {"hosts": {_HOST: [{"login": "octo", "active": True, "state": state, "host": _HOST}]}}
+    )
+
+
+def test_the_page_hears_of_the_limit_and_a_rate_limited_sign_in_check_is_no_answer(
+    answers: list[tuple[int | None, str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _: "/bin/gh")
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _k: None)
+    clock = [0.0]
+    monkeypatch.setattr(github_resource, "_accounts_clock", lambda: clock[0])
+    answers.extend([(0, _accounts("success"), ""), _REST_LIMIT])
+
+    first = github_resource._reference_info("/root", _PR)
+    assert first["rate_limited"]["host"] == _HOST
+    assert first["rate_limited"]["kind"] == "primary"
+    assert isinstance(first["rate_limited"]["until"], int)
+    assert first["pr"] is None
+
+    # The token check now fails the same way: the last good listing stands, as no answer.
+    clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    github_rate_limit.HOLDS.clear(_HOST)
+    github_rate_limit.HOLDS.record(_HOST, RateLimit("primary"))
+    answers.append((1, _accounts("error"), ""))
+    again = github_resource._reference_info("/root", _PR)
+    assert [account["state"] for account in again["accounts"]] == ["success"]
+    assert again["accounts_check"] == "failed"
+    assert again["rate_limited"]["host"] == _HOST
+
+    with pr_resource.github_read_budget_scope(False):
+        off = github_resource._reference_info("/root", _PR)
+    assert "rate_limited" not in off
+
+
+def test_review_conversations_say_the_limit_while_the_host_is_held(
+    answers: list[tuple[int | None, str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runner import github_review_threads
+
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    monkeypatch.setattr(github_resource, "_pr_token", lambda *_a: None)
+    answers.append(_GRAPHQL_LIMIT)
+    with pytest.raises(RateLimitedError) as refused:
+        github_review_threads.read_threads("/root", _PR)
+    assert refused.value.reason == "rate_limited"
+    assert f"rate limiting the host's login on {_HOST}" in str(refused.value)
+
+    with pr_resource.github_read_budget_scope(False), pytest.raises(ValueError) as off:
+        answers.append(_GRAPHQL_LIMIT)
+        github_review_threads.read_threads("/root", _PR)
+    assert not isinstance(off.value, RateLimitedError)
+    assert str(off.value) == "GitHub could not load review conversations."

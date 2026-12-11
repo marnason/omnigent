@@ -21,6 +21,20 @@ class PullRequestError(ValueError):
     reason: str | None = None
 
 
+class RateLimitedError(PullRequestError):
+    """A read refused because GitHub is rate limiting the host's login on that host."""
+
+    reason = "rate_limited"
+
+    def __init__(self, host: str, seconds_left: float) -> None:
+        minutes = max(1, round(seconds_left / 60))
+        super().__init__(
+            f"GitHub is rate limiting the host's login on {host}. "
+            f"Reads resume in about {minutes} min."
+        )
+        self.host = host
+
+
 SANDBOX_ACCOUNT_MESSAGE = (
     "A sandbox makes changes only as its own GitHub account, so its account can't be"
     " switched. Nothing was changed."

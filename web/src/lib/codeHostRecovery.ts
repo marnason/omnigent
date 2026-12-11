@@ -9,6 +9,7 @@ import type {
 } from "@/newPullRequestPage/hooks/usePullRequests";
 import { gitProviderCopy } from "@/lib/gitProviders";
 import { namedCodeHost } from "@/lib/codeHosts";
+import { activeRateLimit, rateLimitResumesAt } from "@/lib/githubRateLimit";
 
 /** The GitHub provider's general guidance, kept for hosts too old to say more. */
 const GITHUB_COPY = gitProviderCopy("github");
@@ -37,7 +38,9 @@ export type CodeHostRecovery =
   /** Signed in, but gh didn't say which accounts it has (an older gh). */
   | { kind: "repo-unreachable" }
   /** A host too old to list accounts; it may not even know whether gh is signed in. */
-  | { kind: "unknown" };
+  | { kind: "unknown" }
+  /** GitHub is rate limiting the host's login, whatever its sign-in; reads resume at `resumesAt`. */
+  | { kind: "rate-limited"; host: string; resumesAt: string };
 
 export type UnsupportedRemoteRecovery =
   /** A registered named host whose pull requests this view can't show; `label` names it. */
@@ -94,6 +97,9 @@ export function githubRecovery(info: NormalizedPullRequestInfo): CodeHostRecover
   if (info.provider !== "github") return null;
   const { auth } = info;
   if (auth.authenticated && info.repo?.name_with_owner) return null;
+  const limit = activeRateLimit(info);
+  if (limit)
+    return { kind: "rate-limited", host: limit.host, resumesAt: rateLimitResumesAt(limit) };
   const accounts = auth.accounts;
   if (accounts === null) {
     // Older hosts count a missing `authenticated` as signed in, so this proves nothing more.
@@ -162,6 +168,13 @@ export const NO_REMOTE_COPY = {
 
 const SSO_HINT = "For an organization with SSO, authorize the account for that organization.";
 const REPO_CHECK_FAILED_TITLE = "Couldn’t open this repository";
+function rateLimitedCopy(recovery: { host: string; resumesAt: string }) {
+  return {
+    title: "GitHub is rate limiting the session’s host",
+    hint: `The host’s GitHub login has used its API budget on ${recovery.host}. Its sign-in is fine. Pull requests load again around ${recovery.resumesAt}.`,
+  };
+}
+
 const CHECK_TIMED_OUT = {
   title: "Checking GitHub timed out",
   hint: "The session’s host didn’t hear back from GitHub in time. Check again in a moment.",
@@ -200,6 +213,8 @@ function desktopRecoveryCopy(
       };
     case "check-timed-out":
       return CHECK_TIMED_OUT;
+    case "rate-limited":
+      return rateLimitedCopy(recovery);
     case "repo-check-failed":
       return {
         title: REPO_CHECK_FAILED_TITLE,
@@ -232,6 +247,8 @@ function webRecoveryCopy(recovery: CodeHostRecovery): { title: string; hint: str
       };
     case "check-timed-out":
       return CHECK_TIMED_OUT;
+    case "rate-limited":
+      return rateLimitedCopy(recovery);
     case "repo-check-failed":
       return {
         title: REPO_CHECK_FAILED_TITLE,

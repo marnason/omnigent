@@ -41,9 +41,12 @@ def _graphql(root: str, reference: PullRequestRef, query: str, **variables: Any)
     try:
         response = json.loads(output)
     except ValueError as exc:
+        github.raise_if_rate_limited(reference.host)
         raise ValueError("GitHub could not load review conversations. Refresh to retry.") from exc
     if not isinstance(response, dict):
         raise ValueError("GitHub returned an unexpected review response.")
+    if response.get("data") is None:
+        github.raise_if_rate_limited(reference.host)
     return response
 
 

@@ -1,6 +1,7 @@
 // Keep a shown GitHub PR through a read that failed; a sign-in gh checked and found failing replaces it.
 
 import { githubRecovery } from "@/lib/codeHostRecovery";
+import { activeRateLimit, rateLimitMessage } from "@/lib/githubRateLimit";
 import type { NormalizedPullRequestInfo } from "@/newPullRequestPage/hooks/usePullRequests";
 
 /** A read that came back without the PR the page already shows; the page keeps that PR. */
@@ -44,12 +45,16 @@ export function lostLoadedPullRequest(
   if (selected && selected.toLowerCase() !== shown.toLowerCase()) return false;
   const { auth, repo } = next;
   if (auth.cli?.available === false && !auth.authenticated) return false;
+  // A rate limit says nothing about the sign-in: the PR stays while reads wait.
+  if (activeRateLimit(next)) return true;
   if (definitelySignedOut(next)) return false;
   return !auth.authenticated || !repo?.name_with_owner;
 }
 
 /** Why a read lost the PR, for "Couldn’t update this pull request: …". */
 export function lostPullRequestReason(next: NormalizedPullRequestInfo): string {
+  const limit = activeRateLimit(next);
+  if (limit) return rateLimitMessage(limit);
   switch (githubRecovery(next)?.kind) {
     case "check-timed-out":
       return "GitHub didn’t answer the session’s host in time.";

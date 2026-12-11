@@ -1,4 +1,6 @@
 import { createComment, type Comment } from "./useComments";
+import { rateLimitedPollInterval } from "@/lib/githubRateLimit";
+import type { PullRequestRateLimit } from "@/newPullRequestPage/hooks/usePullRequests";
 import { requestLocalReviewContext } from "@/lib/localReviewContext";
 import { createStoredChoicePreference } from "@/lib/storedChoicePreference";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -294,6 +296,8 @@ export interface PullRequestInfo {
   prs?: PullRequestAssociation[];
   selected_pr_url?: string;
   tracking_available?: boolean;
+  /** GitHub is rate limiting the host's login; see the new page's `PullRequestInfo`. */
+  rate_limited?: PullRequestRateLimit;
   /** `"association"` on a link or unlink answer that lists only the session's PRs. */
   reply?: typeof ASSOCIATION_REPLY;
   /** False only when this isn't a git repo (see reason); the diff needs one. */
@@ -748,9 +752,16 @@ function pullRequestInfoQueryOptions(
     refetchInterval: options?.poll
       ? (query) => {
           const info = query.state.data;
-          if (options.poll === "linked") return computeLinkedPullRequestPollInterval(info);
-          if (options.poll === "list") return computePullRequestPollInterval(info, true);
-          return info?.tracking_available ? 10_000 : computePullRequestPollInterval(info);
+          const interval =
+            options.poll === "linked"
+              ? computeLinkedPullRequestPollInterval(info)
+              : options.poll === "list"
+                ? computePullRequestPollInterval(info, true)
+                : info?.tracking_available
+                  ? 10_000
+                  : computePullRequestPollInterval(info);
+          // While GitHub rate limits the host, the next poll waits for the limit to lift.
+          return rateLimitedPollInterval(info, interval);
         }
       : false,
     refetchIntervalInBackground: false,
