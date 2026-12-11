@@ -49,6 +49,7 @@ import {
   lostLoadedPullRequest,
   lostPullRequestReason,
   PullRequestRefreshFailedError,
+  refreshRateLimit,
 } from "@/lib/pullRequestRefreshFailure";
 import {
   rowBackstopAfter,
@@ -978,7 +979,7 @@ export function pullRequestInfoQueryOptions(
       const previous = client.getQueryData<PullRequestInfo>(queryKey);
       const next = normalizePullRequestInfo(answered);
       if (lostLoadedPullRequest(previous && normalizePullRequestInfo(previous), next)) {
-        throw new PullRequestRefreshFailedError(lostPullRequestReason(next));
+        throw new PullRequestRefreshFailedError(lostPullRequestReason(next), next.rate_limited);
       }
       return answered;
     },
@@ -1021,11 +1022,15 @@ export function pullRequestInfoQueryOptions(
                   : detailsPollInterval(query, info, options.checksPacing);
             // A failing read backs off on its own. The hourly backstop is a deadline nothing but
             // a hold stretches; a row's 30 s poll slows while nobody uses the window.
-            // While GitHub rate limits the host, the next poll waits for the limit to lift.
-            return pacedPollInterval(query, rateLimitedPollInterval(info, interval), null, {
+            const paced = pacedPollInterval(query, interval, null, {
               kind: backstop && hourlyBackstop ? "deadline" : "poll",
               idlePaced: options.poll === "list" && options.idlePaced === true && !backstop,
             });
+            // While GitHub rate limits the host, the next poll waits for the limit to lift, and
+            // no longer: pacing slows the poll, not the wait. With a PR shown, a rate-limited
+            // read fails and the limit rides on its error.
+            const limited = refreshRateLimit(query.state.error) ?? info?.rate_limited;
+            return rateLimitedPollInterval({ rate_limited: limited }, paced);
           }
         : false,
     refetchIntervalInBackground: false,

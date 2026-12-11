@@ -3,8 +3,10 @@
 GitHub refuses a rate-limited call with a 403 or 429 and "API rate limit exceeded", or a
 GraphQL ``RATE_LIMITED`` error; a rate-limiting ``gh`` wrapper on the host exits with
 ``EX_TEMPFAIL`` (75). Each answer holds that host's reads until it is likely to be lifted,
-so polls stop spending a budget that is already spent. A held host is cleared by the
-first call that succeeds there.
+so polls stop spending a budget that is already spent. GitHub's REST and GraphQL primary
+budgets are separate, so a primary hold covers one of them; a secondary or local limit
+covers the whole host. A hold is cleared by the first read of its budget that started
+after it and succeeded.
 """
 
 from __future__ import annotations
@@ -14,10 +16,14 @@ import re
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 RateLimitKind = Literal["primary", "secondary", "local"]
+# Which of GitHub's primary budgets a read spends.
+Budget = Literal["graphql", "rest"]
+# A hold's scope: one primary budget, or every read of the host.
+_Scope = Literal["graphql", "rest", "host"]
 
 # sysexits' "temporary failure, try again": how a rate-limiting gh wrapper refuses a call.
 EX_TEMPFAIL = 75
@@ -60,6 +66,21 @@ def network_read(argv: Sequence[str]) -> bool:
         if flag in words[:-1]:
             return words[words.index(flag) + 1].upper() == "GET"
     return not _SENDS_FIELDS.intersection(words)
+
+
+# ``gh`` reads that GitHub answers over GraphQL; ``gh api`` reads say so by their endpoint.
+_GRAPHQL_READS = frozenset({("pr", "view"), ("pr", "list"), ("pr", "checks"), ("repo", "view")})
+
+
+def call_budget(argv: Sequence[str]) -> Budget:
+    """The primary budget ``gh`` *argv* spends: GraphQL for ``pr view``-style reads and
+    ``gh api graphql``, REST for the rest."""
+    words = list(argv)
+    if tuple(words[:2]) in _GRAPHQL_READS:
+        return "graphql"
+    if words[:1] == ["api"] and "graphql" in words[1:]:
+        return "graphql"
+    return "rest"
 
 
 def call_host(argv: Sequence[str]) -> str | None:
@@ -125,9 +146,10 @@ def _graphql_rate_limited(stdout: str) -> bool:
 
 @dataclass(frozen=True)
 class Hold:
-    """A host whose reads wait: until when, on which limit, after how many answers in a row."""
+    """A host whose reads wait: until when, on which limit, after how many holds in a row."""
 
     host: str
+    since_monotonic: float
     until_monotonic: float
     until_epoch: float
     kind: RateLimitKind
@@ -139,7 +161,7 @@ class Hold:
 
 
 class Holds:
-    """Every host's hold in this process."""
+    """Every host's holds in this process, one per scope."""
 
     def __init__(
         self,
@@ -147,40 +169,82 @@ class Holds:
         epoch: Callable[[], float] = time.time,
     ) -> None:
         self._lock = threading.Lock()
-        self._holds: dict[str, Hold] = {}
+        self._holds: dict[tuple[str, _Scope], Hold] = {}
         self._monotonic = monotonic
         self._epoch = epoch
 
-    def held(self, host: str) -> Hold | None:
-        """The host's hold while it lasts, else ``None``."""
-        with self._lock:
-            hold = self._holds.get(host)
-        if hold is None or self._monotonic() >= hold.until_monotonic:
-            return None
-        return hold
+    def now(self) -> float:
+        """This table's clock, for when a read starts; see :meth:`clear`."""
+        return self._monotonic()
 
-    def record(self, host: str, limit: RateLimit) -> Hold:
-        """Hold *host* after a rate-limited answer: as long as it said, else a doubling wait."""
+    def held(self, host: str, budget: Budget | None = None) -> Hold | None:
+        """The hold *host*'s reads of *budget* wait on, or any of its holds with no budget.
+
+        The one lasting longest when several apply; ``None`` once they have all ended.
+        """
+        scopes: tuple[_Scope, ...] = (
+            ("graphql", "rest", "host") if budget is None else (budget, "host")
+        )
+        now = self._monotonic()
         with self._lock:
-            previous = self._holds.get(host)
-            strikes = previous.strikes + 1 if previous is not None else 1
-            seconds = limit.retry_after_s
-            if seconds is None:
-                seconds = min(FIRST_HOLD_SECONDS * 2 ** (strikes - 1), MAX_HOLD_SECONDS)
-            hold = Hold(
-                host=host,
-                until_monotonic=self._monotonic() + seconds,
-                until_epoch=self._epoch() + seconds,
-                kind=limit.kind,
-                strikes=strikes,
-            )
-            self._holds[host] = hold
+            active = [
+                hold
+                for scope in scopes
+                if (hold := self._holds.get((host, scope))) is not None
+                and now < hold.until_monotonic
+            ]
+        return max(active, key=lambda hold: hold.until_monotonic, default=None)
+
+    def record(self, host: str, budget: Budget, limit: RateLimit) -> Hold:
+        """Hold *host* after a rate-limited answer: as long as it said, else a doubling wait.
+
+        Answers that land while the hold lasts, such as calls already in flight when it
+        started, keep it: only an answer after it ended counts as another strike.
+        """
+        scope: _Scope = budget if limit.kind == "primary" else "host"
+        key = (host, scope)
+        with self._lock:
+            now = self._monotonic()
+            previous = self._holds.get(key)
+            if previous is not None and now < previous.until_monotonic:
+                if (
+                    limit.retry_after_s is None
+                    or now + limit.retry_after_s <= previous.until_monotonic
+                ):
+                    return previous
+                hold = replace(
+                    previous,
+                    until_monotonic=now + limit.retry_after_s,
+                    until_epoch=self._epoch() + limit.retry_after_s,
+                    kind=limit.kind,
+                )
+            else:
+                strikes = previous.strikes + 1 if previous is not None else 1
+                seconds = limit.retry_after_s
+                if seconds is None:
+                    seconds = min(FIRST_HOLD_SECONDS * 2 ** (strikes - 1), MAX_HOLD_SECONDS)
+                hold = Hold(
+                    host=host,
+                    since_monotonic=now,
+                    until_monotonic=now + seconds,
+                    until_epoch=self._epoch() + seconds,
+                    kind=limit.kind,
+                    strikes=strikes,
+                )
+            self._holds[key] = hold
             return hold
 
-    def clear(self, host: str) -> None:
-        """Forget *host*'s hold after a call there succeeded."""
+    def clear(self, host: str, budget: Budget, started_monotonic: float) -> None:
+        """Forget *host*'s holds on *budget* after a read of it, started at
+        *started_monotonic* (see :meth:`now`), succeeded.
+
+        A read that started before a hold says nothing about it, so that hold stays.
+        """
         with self._lock:
-            self._holds.pop(host, None)
+            for scope in (budget, "host"):
+                hold = self._holds.get((host, scope))
+                if hold is not None and started_monotonic >= hold.since_monotonic:
+                    del self._holds[(host, scope)]
 
     def forget(self) -> None:
         """Drop every hold; for tests."""

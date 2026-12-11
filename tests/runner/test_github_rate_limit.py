@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -70,17 +72,68 @@ def test_network_read_tells_reads_from_writes_and_local_commands(
     assert github_rate_limit.network_read(argv) is reads
 
 
-def test_a_hold_doubles_per_answer_up_to_its_cap_and_takes_a_stated_wait() -> None:
+def test_a_hold_doubles_per_answer_after_it_ended_up_to_its_cap_and_takes_a_stated_wait() -> None:
     now = [100.0]
     holds = github_rate_limit.Holds(monotonic=lambda: now[0], epoch=lambda: 1_000_000 + now[0])
-    waits = [holds.record(_HOST, RateLimit("primary")).until_monotonic - now[0] for _ in range(6)]
+    waits = []
+    for _ in range(6):
+        hold = holds.record(_HOST, "graphql", RateLimit("primary"))
+        waits.append(hold.until_monotonic - now[0])
+        now[0] = hold.until_monotonic
     assert waits == [60.0, 120.0, 240.0, 480.0, 900.0, 900.0]
-    assert holds.record(_HOST, RateLimit("local", 1.0)).until_monotonic == now[0] + 1.0
+    assert holds.record(_HOST, "rest", RateLimit("local", 1.0)).until_monotonic == now[0] + 1.0
     assert holds.held(_HOST) is not None
     now[0] += 1.0
     assert holds.held(_HOST) is None
-    holds.clear(_HOST)
-    assert holds.record(_HOST, RateLimit("primary")).strikes == 1
+    holds.clear(_HOST, "graphql", now[0])
+    assert holds.record(_HOST, "graphql", RateLimit("primary")).strikes == 1
+
+
+def test_answers_landing_while_a_hold_lasts_keep_it_and_add_no_strike() -> None:
+    now = [0.0]
+    holds = github_rate_limit.Holds(monotonic=lambda: now[0])
+    first = holds.record(_HOST, "graphql", RateLimit("primary"))
+    now[0] += 5.0
+    for _ in range(4):
+        assert holds.record(_HOST, "graphql", RateLimit("primary")) == first
+    # A longer stated wait stretches the hold, still without a strike.
+    longer = holds.record(_HOST, "graphql", RateLimit("local", 300.0))
+    assert (longer.strikes, longer.until_monotonic) == (1, now[0] + 300.0)
+
+
+def test_a_primary_hold_covers_its_budget_and_only_a_later_read_of_it_clears_it() -> None:
+    now = [0.0]
+    holds = github_rate_limit.Holds(monotonic=lambda: now[0])
+    before = holds.now()
+    now[0] += 1.0
+    holds.record(_HOST, "graphql", RateLimit("primary"))
+    assert holds.held(_HOST, "graphql") is not None
+    assert holds.held(_HOST, "rest") is None
+    # A REST read, or a GraphQL read that started before the hold, proves nothing.
+    holds.clear(_HOST, "rest", holds.now())
+    holds.clear(_HOST, "graphql", before)
+    assert holds.held(_HOST, "graphql") is not None
+    holds.clear(_HOST, "graphql", holds.now())
+    assert holds.held(_HOST, "graphql") is None
+    # A secondary limit holds every read of the host.
+    holds.record(_HOST, "graphql", RateLimit("secondary"))
+    assert holds.held(_HOST, "rest") is not None
+
+
+@pytest.mark.parametrize(
+    ("argv", "budget"),
+    [
+        (_VIEW, "graphql"),
+        (["pr", "checks", "7"], "graphql"),
+        (["repo", "view", "--json", "name"], "graphql"),
+        (["api", "--hostname", _HOST, "graphql", "-f", "query=q"], "graphql"),
+        (["pr", "diff", "7"], "rest"),
+        (["api", "--hostname", _HOST, "repos/o/r/pulls/7/files"], "rest"),
+        (["auth", "status", "--json", "hosts"], "rest"),
+    ],
+)
+def test_call_budget_names_the_primary_budget_a_read_spends(argv: list[str], budget: str) -> None:
+    assert github_rate_limit.call_budget(argv) == budget
 
 
 @pytest.fixture
@@ -123,6 +176,40 @@ def test_with_the_flag_on_a_rate_limited_host_holds_its_reads_until_one_succeeds
         assert _gh(_VIEW)[0] == 0
     assert calls.started == 1
     assert github_rate_limit.HOLDS.held(_HOST) is None
+
+
+def test_one_burst_of_rate_limited_answers_holds_for_the_first_wait_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Polls in flight together all hear the same limit; that is one hold, not five strikes.
+    together = threading.Barrier(5, timeout=10)
+
+    def answer(_argv: list[str], **_: object) -> tuple[int | None, str, str]:
+        together.wait()
+        return _REST_LIMIT
+
+    monkeypatch.setattr(github_resource, "_run", answer)
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(lambda _: _gh(_VIEW), range(5)))
+    hold = github_rate_limit.HOLDS.held(_HOST)
+    assert hold is not None and hold.strikes == 1
+    assert hold.until_monotonic - hold.since_monotonic == github_rate_limit.FIRST_HOLD_SECONDS
+
+
+def test_a_read_that_started_before_the_hold_or_spends_the_other_budget_keeps_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def in_flight(_argv: list[str], **_: object) -> tuple[int | None, str, str]:
+        # A GraphQL read is refused while this REST read and an older GraphQL read run.
+        github_rate_limit.HOLDS.record(_HOST, "graphql", RateLimit("primary"))
+        return 0, "{}", ""
+
+    monkeypatch.setattr(github_resource, "_run", in_flight)
+    assert _gh(["pr", "view", "7", "-R", f"{_HOST}/example/app"])[0] == 0
+    assert _gh(["pr", "diff", "7", "-R", f"{_HOST}/example/app"])[0] == 0
+    with github_resource._gh_call_count_scope() as calls:
+        assert _gh(_VIEW)[0] is None
+    assert calls.started == 0
 
 
 def test_with_the_flag_off_every_read_runs_as_before(
@@ -198,8 +285,8 @@ def test_the_page_hears_of_the_limit_and_a_rate_limited_sign_in_check_is_no_answ
 
     # The token check now fails the same way: the last good listing stands, as no answer.
     clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
-    github_rate_limit.HOLDS.clear(_HOST)
-    github_rate_limit.HOLDS.record(_HOST, RateLimit("primary"))
+    github_rate_limit.HOLDS.forget()
+    github_rate_limit.HOLDS.record(_HOST, "graphql", RateLimit("primary"))
     answers.append((1, _accounts("error"), ""))
     again = github_resource._reference_info("/root", _PR)
     assert [account["state"] for account in again["accounts"]] == ["success"]

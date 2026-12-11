@@ -2,14 +2,26 @@
 
 import { githubRecovery } from "@/lib/codeHostRecovery";
 import { activeRateLimit, rateLimitMessage } from "@/lib/githubRateLimit";
-import type { NormalizedPullRequestInfo } from "@/newPullRequestPage/hooks/usePullRequests";
+import type {
+  NormalizedPullRequestInfo,
+  PullRequestRateLimit,
+} from "@/newPullRequestPage/hooks/usePullRequests";
 
 /** A read that came back without the PR the page already shows; the page keeps that PR. */
 export class PullRequestRefreshFailedError extends Error {
-  constructor(message: string) {
+  /** The rate limit the failed read reported, so the next poll can wait it out. */
+  readonly rateLimited?: PullRequestRateLimit;
+
+  constructor(message: string, rateLimited?: PullRequestRateLimit) {
     super(message);
     this.name = "PullRequestRefreshFailedError";
+    this.rateLimited = rateLimited;
   }
+}
+
+/** The rate limit a refresh failed on, if `error` is such a failure; else undefined. */
+export function refreshRateLimit(error: unknown): PullRequestRateLimit | undefined {
+  return error instanceof PullRequestRefreshFailedError ? error.rateLimited : undefined;
 }
 
 /**

@@ -300,14 +300,16 @@ def _gh(
     reads = budget_host is not None and (
         _gh_graphql_read.get() or github_rate_limit.network_read(argv)
     )
-    if reads and github_rate_limit.HOLDS.held(budget_host) is not None:
+    budget = github_rate_limit.call_budget(argv)
+    if reads and github_rate_limit.HOLDS.held(budget_host, budget) is not None:
         return None, "", _RATE_LIMIT_HELD
     if (count := _gh_call_count.get()) is not None:
         count.started += 1
+    started = github_rate_limit.HOLDS.now()
     result = _run(invocation.argv, cwd=cwd, timeout=timeout, env=invocation.env)
     if budget_host is not None:
         if (limit := github_rate_limit.classify(*result)) is not None:
-            hold = github_rate_limit.HOLDS.record(budget_host, limit)
+            hold = github_rate_limit.HOLDS.record(budget_host, budget, limit)
             _logger.warning(
                 "github_resource: GitHub is rate limiting %s (%s); holding its reads for %.0fs",
                 budget_host,
@@ -316,7 +318,7 @@ def _gh(
             )
         elif reads and result[0] == 0:
             # Only a read GitHub answered shows the limit lifted; a local command says nothing.
-            github_rate_limit.HOLDS.clear(budget_host)
+            github_rate_limit.HOLDS.clear(budget_host, budget, started)
     if (
         deadline is not None
         and result[0] is None
