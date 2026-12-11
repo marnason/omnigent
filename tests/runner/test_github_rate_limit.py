@@ -59,6 +59,8 @@ def test_classify_names_only_a_rate_limit(
         (["auth", "status", "--json", "hosts"], True),
         (["auth", "token", "-h", _HOST], False),
         (["repo", "set-default", "--view"], False),
+        (["label", "list", "-R", "github.com/o/r", "--json", "name"], True),
+        (["label", "create", "bug", "-R", "github.com/o/r"], False),
         (["api", "--hostname", _HOST, "repos/o/r/pulls/7/files"], True),
         (["api", "--hostname", _HOST, "--method", "GET", "repos/o/r/pulls", "-f", "head=x"], True),
         (["api", "--hostname", _HOST, "graphql", "-f", "query=q"], False),
@@ -136,6 +138,10 @@ def test_a_primary_hold_covers_its_budget_and_only_a_later_read_of_it_clears_it(
         (["pr", "diff", "7"], "rest"),
         (["api", "--hostname", _HOST, "repos/o/r/pulls/7/files"], "rest"),
         (["auth", "status", "--json", "hosts"], "rest"),
+        (["pr", "merge", "7", "-R", "github.com/o/r", "--squash"], "graphql"),
+        (["pr", "edit", "7", "--add-label", "bug"], "graphql"),
+        (["label", "list", "-R", "github.com/o/r", "--json", "name"], "graphql"),
+        (["label", "list", "-R", "github.com/o/r", "--search=bu"], "rest"),
     ],
 )
 def test_call_budget_names_the_primary_budget_a_read_spends(argv: list[str], budget: str) -> None:
@@ -377,3 +383,118 @@ def test_review_conversations_say_the_limit_while_the_host_is_held(
         github_review_threads.read_threads("/root", _PR)
     assert not isinstance(off.value, RateLimitedError)
     assert str(off.value) == "GitHub could not load review conversations."
+
+
+_MERGE_PR = PullRequestRef.from_url("https://github.com/acme/widgets/pull/17")
+
+
+def _merge(account: str | None = None) -> None:
+    # As the provider runs it: every gh call in the step is for the PR's host.
+    with github_resource.gh_target_host_scope(_MERGE_PR.host):
+        github_resource._run_pr_merge(
+            "/root",
+            _MERGE_PR,
+            ["--squash"],
+            action="merge",
+            timed_out="timed out",
+            account=account,
+        )
+
+
+def _answer_by_command(
+    monkeypatch: pytest.MonkeyPatch, answers: dict[tuple[str, str], tuple[int | None, str, str]]
+) -> list[list[str]]:
+    """Stub the ``gh`` process: each command's answer, by its first two words."""
+    started: list[list[str]] = []
+
+    def run(argv: list[str], **_: object) -> tuple[int | None, str, str]:
+        words = argv[1:] if argv[0].endswith("gh") else argv
+        started.append(words)
+        return answers.get((words[0], words[1]), (0, "{}", ""))
+
+    monkeypatch.setattr(github_resource, "_run", run)
+    return started
+
+
+def test_a_merge_github_rate_limited_holds_graphql_reads_and_leaves_rest_reads_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    monkeypatch.setattr(github_resource, "_pr_token", lambda *_a: None)
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _k: None)
+    _answer_by_command(monkeypatch, {("pr", "merge"): _GRAPHQL_LIMIT})
+
+    with pytest.raises(ValueError):
+        _merge()
+
+    assert github_rate_limit.HOLDS.held("github.com", "graphql") is not None
+    assert github_rate_limit.HOLDS.held("github.com", "rest") is None
+
+
+@pytest.mark.parametrize(
+    ("held", "active", "account", "refusal"),
+    [
+        # A REST hold refuses the identity check: the merge waits, as no account mismatch.
+        ("rest", "work", "work", "rate limiting the host's login on github.com"),
+        # A real other account is still refused, whatever GraphQL holds.
+        ("graphql", "work", "personal", "only use its own GitHub account, work"),
+        (None, "work", "work", None),
+    ],
+)
+def test_a_sandbox_merge_tells_an_unverifiable_identity_from_another_account(
+    monkeypatch: pytest.MonkeyPatch,
+    held: str | None,
+    active: str,
+    account: str,
+    refusal: str | None,
+) -> None:
+    monkeypatch.setenv("IS_SANDBOX", "1")
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    if held is not None:
+        github_rate_limit.HOLDS.record("github.com", held, RateLimit("primary"))
+    signed_in = {"login": active, "active": True, "state": "success", "host": "github.com"}
+    started = _answer_by_command(
+        monkeypatch,
+        {("auth", "status"): (0, json.dumps({"hosts": {"github.com": [signed_in]}}), "")},
+    )
+
+    if refusal is None:
+        _merge(account)
+        assert ["pr", "merge"] in [argv[:2] for argv in started]
+        return
+    with pytest.raises(ValueError, match=refusal) as refused:
+        _merge(account)
+    assert isinstance(refused.value, RateLimitedError) is (held == "rest")
+    assert ["pr", "merge"] not in [argv[:2] for argv in started]
+
+
+@pytest.mark.parametrize("kind", ["secondary", "local"])
+def test_the_label_picker_waits_out_a_host_wide_hold_and_loads_after_it(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    now = [0.0]
+    monkeypatch.setattr(
+        github_rate_limit, "HOLDS", github_rate_limit.Holds(monotonic=lambda: now[0])
+    )
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    monkeypatch.setattr(github_resource, "_pr_token", lambda *_a: None)
+    labels = json.dumps([{"name": "bug", "color": "d73a4a", "description": ""}])
+    started = _answer_by_command(monkeypatch, {("label", "list"): (0, labels, "")})
+    limit = RateLimit(kind, 30.0 if kind == "local" else None)
+    github_rate_limit.HOLDS.record("github.com", "graphql", limit)
+
+    with pytest.raises(ValueError, match="labels"):
+        github_resource._repo_labels("/root", _MERGE_PR)
+    with pytest.raises(ValueError, match="labels"):
+        github_resource._repo_labels("/root", _MERGE_PR, text="bu")
+    assert started == []
+
+    with pr_resource.github_read_budget_scope(False):
+        assert [
+            label["name"] for label in github_resource._repo_labels("/root", _MERGE_PR)["data"]
+        ] == ["bug"]
+    now[0] += github_rate_limit.MAX_HOLD_SECONDS
+    assert [
+        label["name"] for label in github_resource._repo_labels("/root", _MERGE_PR)["data"]
+    ] == ["bug"]
+    assert len(started) == 2

@@ -45,6 +45,7 @@ _NETWORK_READS = frozenset(
         ("pr", "list"),
         ("pr", "checks"),
         ("repo", "view"),
+        ("label", "list"),
         ("auth", "status"),
     }
 )
@@ -72,16 +73,22 @@ def network_read(argv: Sequence[str]) -> bool:
     return not _SENDS_FIELDS.intersection(words)
 
 
-# ``gh`` reads that GitHub answers over GraphQL; ``gh api`` reads say so by their endpoint.
-_GRAPHQL_READS = frozenset({("pr", "view"), ("pr", "list"), ("pr", "checks"), ("repo", "view")})
-
-
 def call_budget(argv: Sequence[str]) -> Budget:
-    """The primary budget ``gh`` *argv* spends: GraphQL for ``pr view``-style reads and
-    ``gh api graphql``, REST for the rest."""
+    """The primary budget ``gh`` *argv* spends, reads and writes alike.
+
+    GraphQL for every ``gh pr`` command but ``pr diff`` (a merge or an edit included),
+    ``repo view``, ``label list`` without ``--search`` and ``gh api graphql``; REST for the
+    rest, such as ``pr diff``, a label search, ``auth status`` and ``gh api`` REST paths.
+    """
     words = list(argv)
-    if tuple(words[:2]) in _GRAPHQL_READS:
+    command = tuple(words[:2])
+    if words[:1] == ["pr"]:
+        return "rest" if command == ("pr", "diff") else "graphql"
+    if command == ("repo", "view"):
         return "graphql"
+    if command == ("label", "list"):
+        searches = any(w == "--search" or w.startswith("--search=") for w in words)
+        return "rest" if searches else "graphql"
     if words[:1] == ["api"] and "graphql" in words[1:]:
         return "graphql"
     return "rest"

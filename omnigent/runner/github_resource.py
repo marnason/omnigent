@@ -2828,7 +2828,11 @@ def _run_pr_merge(
             )
         elif _in_sandbox():
             token, login = None, None
-            sandbox_login = _active_login(root, reference.host)
+            with watch_rate_limit() as identity_check:
+                sandbox_login = _active_login(root, reference.host)
+            # A held account check couldn't verify the identity, which is no mismatch.
+            if sandbox_login is None:
+                raise_if_rate_limited(identity_check)
         else:
             token, login = _gh_auth_token(root, account, reference.host), account
         # Without the selected account's token gh would run as another account.
