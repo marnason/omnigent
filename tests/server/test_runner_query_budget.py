@@ -232,7 +232,8 @@ async def test_idle_runner_query_budget(
             steady_start = len(observed)
             await asyncio.sleep(steady_seconds)
             steady = observed[steady_start:]
-        # list_conversations_by_runner_id rescans use ORDER BY id LIMIT; reconnect is unbounded.
+        # By-runner reads page on ORDER BY id LIMIT; each reconnect reads one page per runner,
+        # so only reads beyond that come from saved-message polling.
         rescan_shapes = Counter(
             shape
             for sql in observed
@@ -262,7 +263,7 @@ async def test_idle_runner_query_budget(
                 stream.write(json.dumps(result) + "\n")
         # This grid catches aggregate query growth that a review of one change can miss.
         assert result["steady"]["writes"] <= _STEADY_WRITE_BUDGET, result
-        assert bool(rescan_shapes) == expect_polling, result
+        assert (sum(rescan_shapes.values()) > runner_count) == expect_polling, result
         if expect_polling:
             # Aggregate positive controls observe enabled background reads, not the drain cadence.
             return

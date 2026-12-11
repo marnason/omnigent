@@ -917,18 +917,36 @@ _ID_READ_BATCH_SIZE = 500
 
 
 def _read_in_id_batches(
-    ids: Iterable[str], read_batch: Callable[[list[str]], Sequence[Any]]
+    session: Session,
+    ids: Iterable[str],
+    read_batch: Callable[[list[str]], Sequence[Any]],
+    *,
+    extra_binds: int = 0,
 ) -> list[Any]:
     """
-    Run *read_batch* over the unique *ids* in batches of :data:`_ID_READ_BATCH_SIZE`.
+    Run *read_batch* over the unique *ids* in batches of at most :data:`_ID_READ_BATCH_SIZE`.
 
+    Batches shrink to fit the session dialect's bind-parameter ceiling.
+
+    :param session: The session *read_batch* executes on.
     :param ids: Ids to read, e.g. ``["conv_a", "conv_b"]``. Duplicates are
         read once, in first-seen order.
     :param read_batch: Reads one batch of ids and returns its rows.
+    :param extra_binds: Binds each statement adds beyond the workspace and
+        a few fixed values, e.g. the number of label keys.
     :returns: Every batch's rows, concatenated in batch order.
     """
+    max_parameters = (
+        _D1_MAX_BOUND_PARAMETERS
+        if session.get_bind().dialect.name == "cloudflare_d1"
+        else _SQLITE_MAX_BOUND_PARAMETERS
+    )
+    batch_size = max(
+        1,
+        min(_ID_READ_BATCH_SIZE, max_parameters - _ARM_STATEMENT_RESERVED_BINDS - extra_binds),
+    )
     rows: list[Any] = []
-    for batch in batched(dict.fromkeys(ids), _ID_READ_BATCH_SIZE):
+    for batch in batched(dict.fromkeys(ids), batch_size):
         rows.extend(read_batch(list(batch)))
     return rows
 
@@ -972,7 +990,9 @@ def _fetch_labels_bulk(
             statement = statement.where(SqlConversationLabel.key.in_(keys))
         return session.execute(statement).all()
 
-    rows = _read_in_id_batches(conversation_ids, read_batch)
+    rows = _read_in_id_batches(
+        session, conversation_ids, read_batch, extra_binds=len(keys) if keys else 0
+    )
     out: dict[str, dict[str, str]] = {}
     for conv_id, key, value in rows:
         if not key.startswith(RECOVERY_LABEL_PREFIX):
@@ -1110,10 +1130,10 @@ _SQLITE_MAX_BOUND_PARAMETERS = 999
 _MAX_ARMS_PER_STATEMENT = 100
 # Binds left for the clauses around a statement's per-id arms.
 _ARM_STATEMENT_RESERVED_BINDS = 4
-# Workspace, parent id and limit.
-_NEWEST_CHILDREN_BINDS_PER_ARM = 3
-# Workspace, conversation id, item type and limit.
-_LATEST_MESSAGES_BINDS_PER_ARM = 4
+# Workspace, parent id, limit and the OFFSET SQLite renders with LIMIT.
+_NEWEST_CHILDREN_BINDS_PER_ARM = 4
+# Workspace, conversation id, item type, limit and offset.
+_LATEST_MESSAGES_BINDS_PER_ARM = 5
 # Byte budget for dialects without a per-statement packet limit. MySQL reads
 # the connection's actual max_allowed_packet instead (see
 # _bulk_insert_budget_bytes).
@@ -2036,6 +2056,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return {}
         with self._session("select_runner_ids") as session:
             rows = _read_in_id_batches(
+                session,
                 conversation_ids,
                 lambda batch: session.execute(
                     select(SqlConversationMetadata.id, SqlConversationMetadata.runner_id).where(
@@ -2082,6 +2103,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # runner_id and host_id are in the Omnigent DB (metadata).
         with self._session("get_session_connectivity") as session:
             meta_rows = _read_in_id_batches(
+                session,
                 conversation_ids,
                 lambda batch: session.execute(
                     select(
@@ -2100,6 +2122,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # the import-source label marks a transcript with no live executor.
         with self._conv_session("get_session_connectivity") as ap_sess:
             label_rows = _read_in_id_batches(
+                ap_sess,
                 conversation_ids,
                 lambda batch: ap_sess.execute(
                     select(
@@ -2138,6 +2161,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return {}
         with self._conv_session("get_session_activity") as session:
             updated = _read_in_id_batches(
+                session,
                 conversation_ids,
                 lambda batch: session.execute(
                     select(
@@ -2150,6 +2174,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             current_runs = dict(
                 _read_in_id_batches(
+                    session,
                     conversation_ids,
                     lambda batch: (
                         session.execute(
@@ -2170,6 +2195,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return {}
         with self._session("get_session_activity") as session:
             meta_rows = _read_in_id_batches(
+                session,
                 [row.id for row in updated],
                 lambda batch: session.execute(
                     select(
@@ -2231,6 +2257,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return {}
         with self._conv_session("get_conversations") as session:
             rows: list[SqlConversation] = _read_in_id_batches(
+                session,
                 conversation_ids,
                 lambda batch: (
                     session.execute(
@@ -2254,6 +2281,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             row_ids = [r.id for r in rows]
             with self._session("get_conversations") as meta_sess:
                 meta_rows = _read_in_id_batches(
+                    meta_sess,
                     row_ids,
                     lambda batch: (
                         meta_sess.execute(
@@ -7384,7 +7412,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         Return the first *limit* conversations bound to the given ``runner_id``.
 
         Reads ``ix_conversation_metadata_runner_id`` in id order from *after*,
-        so rows examined stay O(*limit*).
+        so rows examined stay O(*limit*) per statement. Bindings whose
+        conversation row is gone are skipped and the next ids read in their
+        place.
 
         :param runner_id: Runner identifier, e.g.
             ``"runner_token_a1b2c3d4..."``.
@@ -7396,6 +7426,22 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if limit <= 0:
             raise ValueError("limit must be positive")
+        conversations: list[Conversation] = []
+        cursor = after
+        # A metadata row whose conversation row is gone hydrates to nothing; read on
+        # so a short result still means no later bound session exists.
+        while len(conversations) < limit:
+            wanted = limit - len(conversations)
+            meta_rows = self._runner_metadata_page(runner_id, after=cursor, limit=wanted)
+            conversations += self._hydrate_runner_conversations(meta_rows, label_keys)
+            if len(meta_rows) < wanted:
+                break
+            cursor = meta_rows[-1].id
+        return conversations
+
+    def _runner_metadata_page(
+        self, runner_id: str, *, after: str | None, limit: int
+    ) -> Sequence[SqlConversationMetadata]:
         query = select(SqlConversationMetadata).where(
             SqlConversationMetadata.workspace_id == current_workspace_id(),
             SqlConversationMetadata.runner_id == runner_id,
@@ -7413,13 +7459,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             .limit(limit)
         )
         with self._session("list_conversations_by_runner_id") as session:
-            meta_rows = session.execute(query).scalars().all()
+            return session.execute(query).scalars().all()
+
+    def _hydrate_runner_conversations(
+        self,
+        meta_rows: Sequence[SqlConversationMetadata],
+        label_keys: tuple[str, ...] | None,
+    ) -> list[Conversation]:
         if not meta_rows:
             return []
         conv_ids = [m.id for m in meta_rows]
         meta_by_id = {m.id: m for m in meta_rows}
         with self._conv_session("list_conversations_by_runner_id") as ap_sess:
             ap_rows: list[SqlConversation] = _read_in_id_batches(
+                ap_sess,
                 conv_ids,
                 lambda batch: (
                     ap_sess.execute(
